@@ -12,10 +12,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "src"))
 import streamlit as st
 import pandas as pd
 import time
+from pathlib import Path
 
-from src.reddit_fetcher import fetch_posts, fetch_comments, fetch_subreddit_info
-from praw.sentiment_analyzer import get_analyzer
-from wrapper.visualizations import (
+from reddit_fetcher import fetch_posts, fetch_comments, fetch_subreddit_info
+from sentiment_analyzer import get_analyzer
+from cache_manager import get_cache
+from visualizations import (
     sentiment_donut,
     score_distribution,
     sentiment_over_time,
@@ -24,7 +26,7 @@ from wrapper.visualizations import (
     make_wordcloud,
     sentiment_heatmap_by_flair,
 )
-from charts.utils import (
+from utils import (
     compute_summary_stats,
     format_number,
     sentiment_emoji,
@@ -228,7 +230,25 @@ with st.sidebar:
 
     run_btn = st.button("🚀 Run Analysis", use_container_width=True)
 
+    # Demo mode — works without Reddit credentials
+    _demo_path = Path(__file__).parent / ".cache" / "demo_posts.parquet"
+    demo_btn = st.button("🎭 Load Demo Data", use_container_width=True,
+                         help="Load pre-scored demo data (no Reddit creds needed).") if _demo_path.exists() else False
+    if not _demo_path.exists():
+        st.caption("💡 Run  for offline demo.")
+
+    # Cache controls
+    _cache = get_cache()
+    _entries = _cache.list_entries()
+    _fresh = sum(1 for e in _entries if e["fresh"])
     st.divider()
+    if _entries:
+        st.markdown("### 🗄️ Cache")
+        st.caption(f"{_fresh}/{len(_entries)} entries fresh · {_cache.cache_size_mb} MB")
+        if st.button("🗑️ Clear Cache", use_container_width=True):
+            _cache.invalidate()
+            st.toast("Cache cleared.")
+        st.divider()
 
     st.markdown("### 🎛️ Filters")
     min_upvotes = st.slider("Min upvotes", 0, 5000, 0, step=50)
@@ -252,8 +272,29 @@ st.markdown('<p class="hero-sub">Analyze the emotional pulse of any subreddit us
 st.divider()
 
 
+# ─── Demo data loader ─────────────────────────────────────────────────────────
+if demo_btn:
+    _demo_path = Path(__file__).parent / ".cache" / "demo_posts.parquet"
+    try:
+        _demo_df = pd.read_parquet(_demo_path)
+        st.session_state.posts_df = _demo_df
+        st.session_state.subreddit_info = {
+            "name": "demo", "title": "Demo Subreddit",
+            "description": "Synthetic data — run scripts/demo_data.py to regenerate.",
+            "subscribers": 0, "created_utc": pd.Timestamp.now(), "over18": False,
+        }
+        st.session_state.last_query = {
+            "subreddit": "demo", "sort": "demo", "limit": len(_demo_df),
+        }
+        st.toast("Demo data loaded! Explore the dashboard below.", icon="🎭")
+    except Exception as _e:
+        st.error(f"Could not load demo data: {_e}")
+
 # ─── Run Analysis ─────────────────────────────────────────────────────────────
 if run_btn:
+    _cache = get_cache()
+    _cached_df = _cache.get(subreddit, sort_by, int(limit))
+
     with st.status(f"🔄 Fetching r/{subreddit}...", expanded=True) as status:
         try:
             # 1 — Fetch subreddit metadata
@@ -264,32 +305,37 @@ if run_btn:
             except Exception:
                 st.session_state.subreddit_info = None
 
-            # 2 — Fetch posts
-            st.write(f"📥 Fetching {limit} posts from r/{subreddit} ({sort_by})...")
-            df = fetch_posts(subreddit, limit=limit, sort=sort_by, time_filter=time_filter)
+            # 2 — Fetch posts (cache-first)
+            if _cached_df is not None:
+                st.write(f"⚡ Loaded **{len(_cached_df)}** posts from cache (< 30 min old).")
+                df = _cached_df
+            else:
+                st.write(f"📥 Fetching {limit} posts from r/{subreddit} ({sort_by})...")
+                df = fetch_posts(subreddit, limit=int(limit), sort=sort_by, time_filter=time_filter)
 
-            if df.empty:
-                st.error("No posts found. Check the subreddit name.")
-                st.stop()
+                if df.empty:
+                    st.error("No posts found. Check the subreddit name.")
+                    st.stop()
 
-            st.write(f"✅ Retrieved **{len(df)}** posts.")
+                st.write(f"✅ Retrieved **{len(df)}** posts.")
 
-            # 3 — Sentiment analysis
-            st.write("🤖 Running sentiment analysis (this may take 20–60s)...")
-            analyzer = get_analyzer()
-            progress_bar = st.progress(0)
+                # 3 — Sentiment analysis
+                st.write("🤖 Running sentiment analysis (this may take 20–60s)...")
+                analyzer = get_analyzer()
+                progress_bar = st.progress(0)
 
-            def _progress(current, total):
-                progress_bar.progress(current / total)
+                df = analyzer.analyze_dataframe(df, text_col="text")
+                progress_bar.progress(1.0)
 
-            df = analyzer.analyze_dataframe(df, text_col="text")
-            progress_bar.progress(1.0)
+                # Write to cache
+                _cache.set(subreddit, sort_by, int(limit), df)
+                st.write("💾 Results cached for 30 minutes.")
 
             st.session_state.posts_df = df
             st.session_state.last_query = {
                 "subreddit": subreddit,
                 "sort": sort_by,
-                "limit": limit,
+                "limit": int(limit),
             }
             status.update(label="✅ Analysis complete!", state="complete")
 
@@ -456,7 +502,7 @@ if st.session_state.posts_df is not None:
         st.markdown(f"#### Raw Data — **{len(df)}** posts")
         st.dataframe(df, use_container_width=True, height=500)
 
-        col_dl1, col_dl2 = st.columns(2)
+        col_dl1, col_dl2, col_dl3 = st.columns(3)
         with col_dl1:
             csv = df.to_csv(index=False)
             st.download_button(
@@ -475,6 +521,26 @@ if st.session_state.posts_df is not None:
                 mime="application/json",
                 use_container_width=True,
             )
+        with col_dl3:
+            try:
+                from report_generator import generate_html_report
+                from visualizations import sentiment_donut, sentiment_over_time
+                html_report = generate_html_report(
+                    df,
+                    subreddit=query.get("subreddit", "sub"),
+                    sort_method=query.get("sort", "hot"),
+                    donut_fig=sentiment_donut(df),
+                    timeline_fig=sentiment_over_time(df),
+                )
+                st.download_button(
+                    "⬇️ Download HTML Report",
+                    data=html_report,
+                    file_name=f"reddit_{query.get('subreddit','sub')}_report.html",
+                    mime="text/html",
+                    use_container_width=True,
+                )
+            except Exception:
+                st.info("Install `kaleido` to embed charts in the HTML report.")
 
 else:
     # ── Empty state ───────────────────────────────────────────────────────

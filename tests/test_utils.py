@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 import pytest
 import pandas as pd
-from utils import (
+from charts.utils import (
     clean_text,
     format_number,
     compute_summary_stats,

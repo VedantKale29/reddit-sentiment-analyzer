@@ -13,9 +13,9 @@ import streamlit as st
 import pandas as pd
 import time
 
-from reddit_fetcher import fetch_posts, fetch_comments, fetch_subreddit_info
-from sentiment_analyzer import get_analyzer
-from visualizations import (
+from src.reddit_fetcher import fetch_posts, fetch_comments, fetch_subreddit_info
+from praw.sentiment_analyzer import get_analyzer
+from wrapper.visualizations import (
     sentiment_donut,
     score_distribution,
     sentiment_over_time,
@@ -24,7 +24,7 @@ from visualizations import (
     make_wordcloud,
     sentiment_heatmap_by_flair,
 )
-from utils import (
+from charts.utils import (
     compute_summary_stats,
     format_number,
     sentiment_emoji,
